@@ -18,16 +18,83 @@ must already use the ``mantid`` projection.
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
 from typing import Any
 
+import matplotlib
 import matplotlib.pyplot as plt
 from mantid import plots  # noqa: F401  (registers the 'mantid' projection)
+from mantid.kernel import Logger
 from matplotlib.colors import LogNorm
+
+_log = Logger("vnext.plotting")
 
 # When plot_pattern/plot_contour open one figure window per bank, cascade
 # each successive window this many pixels down and to the right so the
 # corner of every window underneath stays visible.
 CASCADE_OFFSET_PX = 40
+
+# Backends tried, in order, when the Qt backend cannot start.
+FALLBACK_BACKENDS = ("TkAgg", "Agg")
+
+# Starts a bare QApplication with the same Qt binding matplotlib would use.
+_QT_PROBE = "from matplotlib.backends.qt_compat import QtWidgets; QtWidgets.QApplication([])"
+
+_backend_checked = False
+
+
+def _ensure_usable_backend() -> None:
+    """Switch away from a Qt backend that cannot start, once per session.
+
+    When Qt cannot initialise a platform plugin (e.g. a missing or unfindable
+    ``xcb`` plugin on a remote cluster node) it calls ``qFatal`` and aborts the
+    whole process the moment the first figure is created, which Python cannot
+    catch.  So start a ``QApplication`` in a throwaway subprocess first; if that
+    dies, fall back to Tk (or headless Agg) instead of taking down the console.
+    """
+
+    global _backend_checked
+    if _backend_checked:
+        return
+    _backend_checked = True
+
+    if not matplotlib.get_backend().lower().startswith("qt"):
+        return
+
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", _QT_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _log.warning(f"Could not check that Qt can start ({e}); keeping the Qt backend.")
+        return
+    if probe.returncode == 0:
+        return
+
+    reason = probe.stderr.strip().splitlines()
+    _log.warning("Qt cannot open plot windows" + (f": {reason[0]}" if reason else "."))
+    for backend in FALLBACK_BACKENDS:
+        try:
+            plt.switch_backend(backend)
+        except ImportError:
+            continue
+        if backend == "Agg":
+            _log.warning("No interactive plotting backend is available; plots will not be shown.")
+        else:
+            _log.warning(f"Falling back to the {backend} plotting backend.")
+        return
+
+
+def _subplots(**kwargs):
+    """``plt.subplots`` after making sure the backend can open windows."""
+
+    _ensure_usable_backend()
+    return plt.subplots(**kwargs)
 
 
 def _mantid_subplots(**kwargs):
@@ -38,7 +105,7 @@ def _mantid_subplots(**kwargs):
 
     subplot_kw = kwargs.pop("subplot_kw", {})
     subplot_kw.setdefault("projection", "mantid")
-    return plt.subplots(subplot_kw=subplot_kw, **kwargs)
+    return _subplots(subplot_kw=subplot_kw, **kwargs)
 
 
 def _cascade_figures(axes, *, offset: int = CASCADE_OFFSET_PX):
@@ -169,7 +236,7 @@ def plot_pixel(pixel: dict[str, Any], *, ax=None, show: bool = False):
     """
 
     if ax is None:
-        _, ax = plt.subplots()
+        _, ax = _subplots()
 
     scatter = ax.scatter(pixel["azimuthal"], pixel["two_theta"], c=pixel["counts"])
     ax.set_xlabel("azimuthal (deg)")

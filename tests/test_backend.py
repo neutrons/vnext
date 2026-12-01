@@ -656,3 +656,65 @@ def test_plot_contour_skips_blank_banks():
     assert axes[0].get_title() == "bank 1"
     for bank in (1, 2):
         DeleteWorkspace(f"test_plot_contour_blank_ws{bank}")
+
+
+# ---------------------------------------------------------------------------
+# plotting backend fallback (Qt aborts the process when it cannot start)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def unchecked_backend(monkeypatch):
+    """Force the once-per-session backend check to run again."""
+
+    from vnext import plotting
+
+    monkeypatch.setattr(plotting, "_backend_checked", False)
+    return plotting
+
+
+def _probe_result(returncode, stderr=""):
+    return MagicMock(returncode=returncode, stderr=stderr)
+
+
+def test_unusable_qt_falls_back_to_tk(unchecked_backend):
+    plotting = unchecked_backend
+    failed = _probe_result(134, 'qt.qpa.plugin: Could not find the Qt platform plugin "xcb" in ""\n')
+    with (
+        patch.object(plotting.matplotlib, "get_backend", return_value="qtagg"),
+        patch.object(plotting.subprocess, "run", return_value=failed) as probe,
+        patch.object(plotting.plt, "switch_backend") as switch,
+    ):
+        plotting._ensure_usable_backend()
+        plotting._ensure_usable_backend()  # checked only once per session
+    probe.assert_called_once()
+    switch.assert_called_once_with("TkAgg")
+
+
+def test_unusable_qt_without_tk_falls_back_to_agg(unchecked_backend):
+    plotting = unchecked_backend
+    with (
+        patch.object(plotting.matplotlib, "get_backend", return_value="QtAgg"),
+        patch.object(plotting.subprocess, "run", return_value=_probe_result(134)),
+        patch.object(plotting.plt, "switch_backend", side_effect=[ImportError, None]) as switch,
+    ):
+        plotting._ensure_usable_backend()
+    assert [c.args[0] for c in switch.call_args_list] == ["TkAgg", "Agg"]
+
+
+def test_working_qt_is_kept(unchecked_backend):
+    plotting = unchecked_backend
+    with (
+        patch.object(plotting.matplotlib, "get_backend", return_value="qtagg"),
+        patch.object(plotting.subprocess, "run", return_value=_probe_result(0)),
+        patch.object(plotting.plt, "switch_backend") as switch,
+    ):
+        plotting._ensure_usable_backend()
+    switch.assert_not_called()
+
+
+def test_non_qt_backend_is_not_probed(unchecked_backend):
+    plotting = unchecked_backend
+    with patch.object(plotting.subprocess, "run") as probe:
+        plotting._ensure_usable_backend()  # tests run under Agg
+    probe.assert_not_called()
